@@ -23,7 +23,7 @@ from typing import Any, Callable
 import safety
 from config import Settings
 from conversation import Conversation, ConversationStore
-from verification import ChangeKind, VerificationTracker
+from verification import ChangeKind, VerificationTracker, is_test_path
 
 #: How many times the same tool call may repeat in one turn before it is blocked.
 MAX_IDENTICAL_CALLS = 3
@@ -89,6 +89,8 @@ Rules:
 7. Keep replies short. The user is waiting on a CPU-only machine.
 8. NEVER edit a test file to make a failing test pass. Fix the code the test exercises.
    Read the test first: whatever it imports is the file to open and change.
+   Changing an assertion so a wrong implementation passes is not a fix, and it is
+   blocked unless the user approves it. Files marked (TEST) below are test files.
 9. If a test still fails after one attempt, re-read the file before editing again.
    Never repeat an identical edit; if it was blocked or failed, change your approach.
 10. Do not claim a task is complete unless you ran a test or check and saw it pass.
@@ -250,6 +252,8 @@ class AgentWorker:
         self._pending_calls: dict[str, dict] = {}
         self._current_task = None
         self.cancelled = False
+        #: Permission level of the running turn, used by the test-edit guard.
+        self.current_permission = safety.PermissionLevel.STANDARD
 
     # -- infrastructure ------------------------------------------------------
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -469,7 +473,10 @@ class AgentWorker:
             )[:60]
         except OSError:
             files = []
-        listing = "\n".join(f"  - {name}" for name in files) or "  (empty workspace)"
+        def _mark(name: str) -> str:
+            return f"  - {name}  (TEST)" if is_test_path(name) else f"  - {name}"
+
+        listing = "\n".join(_mark(name) for name in files) or "  (empty workspace)"
         return (
             f"{SYSTEM_PROMPT}\n"
             f"WORKSPACE ROOT: {workspace}\n"
@@ -487,6 +494,7 @@ class AgentWorker:
     async def _start_agent(self, agent_settings: AgentSettings):
         from google.antigravity import Agent, LocalOpenAIAgentConfig
 
+        self.current_permission = agent_settings.permission
         signature = (
             agent_settings.model,
             str(agent_settings.workspace),
@@ -540,8 +548,34 @@ class AgentWorker:
 
             async def run(self, context, data):
                 name = getattr(data, "name", "tool")
+                args = getattr(data, "args", None) or {}
                 detail = worker._describe_tool_call(data)
                 worker.log("tool", name, detail)
+
+                # A model that cannot fix the code will try to fix the test
+                # instead. Changing a test is therefore a separate, visible
+                # decision: it needs approval unless the level is ``trusted``.
+                target = worker._write_target(name, args)
+                if target and name in WRITE_TOOLS and is_test_path(target):
+                    if worker.current_permission is not safety.PermissionLevel.TRUSTED:
+                        approved = await asyncio.to_thread(
+                            worker.approvals.request,
+                            name,
+                            f"Change a TEST file: {target}\n\nEditing the test can hide the real bug. "
+                            "Allow only if the test itself is wrong.",
+                            600.0,
+                        )
+                        if not approved:
+                            worker.log("error", "test_edit_denied", target)
+                            return types.HookResult(
+                                allow=False,
+                                message=(
+                                    "Blocked: this is a test file and the user did not approve "
+                                    "changing it. Fix the source file the test exercises "
+                                    "instead, or report what is wrong with the test."
+                                ),
+                            )
+                        worker.log("info", "test_edit_approved", target)
 
                 # Loop breaker: a small model will happily repeat the same
                 # failing call forever. Allow a couple of retries, then say so.
@@ -586,8 +620,7 @@ class AgentWorker:
                 # Remember what this call is about: the post-tool hook receives
                 # a ToolResult with no args, so this is where the facts come from.
                 call_id = getattr(data, "id", "")
-                info = {"name": name, "args": getattr(data, "args", {}) or {}, "at": time.time()}
-                target = worker._write_target(name, info["args"])
+                info = {"name": name, "args": args, "at": time.time()}
                 if target:
                     info["path"] = target
                     try:

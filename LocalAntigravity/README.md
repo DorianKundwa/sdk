@@ -144,6 +144,13 @@ would otherwise install `BuiltinTools.minimal()` (only `view_file`, `create_file
 model to guess file paths. A regression test (`tests/test_agent_config.py`) builds a real
 config and asserts those tools survive the preset.
 
+A second, separate guard covers the most damaging shortcut a small model takes: changing
+the test until it passes. Below `trusted`, any `edit_file`/`create_file`/`delete_file` that
+targets a test file raises an approval request (*“Change a TEST file: tests/test_x.py”*), and
+a denial blocks the call with an instruction to fix the source instead. The prompt also
+lists test files with a `(TEST)` marker so the model can tell them apart. Covered by
+`tests/test_verification_wiring.py`.
+
 Beyond that, this project registers two more tools (`agent.py` → `build_file_tools`):
 
 * `delete_file(path)` — confirmation required, backup kept,
@@ -286,7 +293,7 @@ ANTIGRAVITY_WEB_PORT=8765
 ## Tests
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests -q            # 143 passed, 1 skipped
+.venv\Scripts\python.exe -m pytest tests -q            # 148 passed, 1 skipped
 ```
 
 The slow real-model test is opt-in:
@@ -360,7 +367,7 @@ LocalAntigravity/
   conversation.py      JSON conversation history
   web/                 Flask app + the four-panel workspace UI
   scripts/             setup / launch / shutdown / diagnostics / models
-  tests/               143 unit tests + opt-in real-model test
+  tests/               148 unit tests + opt-in real-model test
   docs/                IDE compatibility report, benchmark report
   workspace/demo_project/  small Flask project to try the agent on
 ```
