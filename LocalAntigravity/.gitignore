@@ -5,3 +5,9 @@ __pycache__/
 logs/
 .pytest_cache/
 workspace/*/__pycache__/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+*.exe

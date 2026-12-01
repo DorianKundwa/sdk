@@ -8,6 +8,7 @@ Ryzen 7 PRO 4750U (8C/16T), 16 GB RAM, no CUDA.
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,7 +17,35 @@ try:  # python-dotenv is optional; the project only needs it for .env support
 except ImportError:  # pragma: no cover
     load_dotenv = None
 
-BASE_DIR = Path(__file__).resolve().parent
+
+def _project_dir() -> Path:
+    """Return the project folder that holds ``.env`` and ``main.py``.
+
+    When bundled with PyInstaller (onefile) ``__file__`` points into a
+    temporary extraction directory, so the project folder is resolved from the
+    executable's location instead.  The search order is:
+
+    1. the executable's parent's parent (the ``LocalAntigravity/`` folder when
+       the ``.exe`` lives in ``dist/``),
+    2. the executable's own folder,
+    3. the current working directory.
+
+    The first candidate that contains ``.env`` wins; otherwise the current
+    working directory is used so the exe can still be run from a folder that
+    holds ``.env``.
+    """
+    try:
+        exe = Path(sys.executable).resolve()
+    except Exception:
+        exe = Path(__file__).resolve().parent
+    candidates = [exe.parent.parent, exe.parent, Path.cwd()]
+    for candidate in candidates:
+        if (candidate / ".env").is_file():
+            return candidate
+    return Path.cwd()
+
+
+BASE_DIR = _project_dir()
 
 if load_dotenv:
     load_dotenv(BASE_DIR / ".env")
