@@ -21,7 +21,14 @@ from agent import AgentSettings, AgentWorker  # noqa: E402
 from config import settings  # noqa: E402
 from conversation import ConversationStore  # noqa: E402
 from model_manager import ModelManager, OllamaError  # noqa: E402
-from workspace_manager import WorkspaceManager  # noqa: E402
+from terminal_manager import TerminalManager  # noqa: E402
+from verification import (  # noqa: E402
+    classify_check,
+    detect_check_command,
+    is_test_path,
+    parse_outcome,
+)
+from workspace_manager import LANGUAGE_BY_EXT, WorkspaceManager  # noqa: E402
 
 
 class AgentState:
@@ -92,6 +99,8 @@ def create_app() -> Flask:
                 else None,
                 "approvals": agent_state.worker.approvals.pending(),
                 "last_error": agent_state.worker.last_error,
+                "verification": agent_state.worker.verification.summary(),
+                "check_command": detect_check_command(agent_state.workspace)[0],
             }
         )
 
@@ -139,9 +148,137 @@ def create_app() -> Flask:
             {
                 "workspace": str(agent_state.workspace),
                 "files": manager.tree(),
+                "tree": manager.nested_tree(),
                 "summary": manager.summary(),
             }
         )
+
+    @app.get("/api/file")
+    def api_file():
+        agent_state = get_state()
+        relative = request.args.get("path", "").strip()
+        if not relative:
+            return jsonify({"ok": False, "error": "path required"}), 400
+        manager = agent_state.workspace_manager()
+        try:
+            content = manager.read_file(relative)
+            path = manager.resolve(relative, must_exist=True)
+        except (safety.PathAccessError, FileNotFoundError, ValueError) as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        suffix = path.suffix.lower()
+        return jsonify(
+            {
+                "ok": True,
+                "path": manager.relative(path),
+                "name": path.name,
+                "content": content,
+                "language": LANGUAGE_BY_EXT.get(suffix, ""),
+                "is_test": is_test_path(path),
+                "lines": content.count("\n") + 1,
+                "truncated": "[truncated" in content,
+            }
+        )
+
+    @app.get("/api/diff")
+    def api_diff():
+        agent_state = get_state()
+        relative = request.args.get("path", "").strip()
+        if not relative:
+            return jsonify({"ok": False, "error": "path required"}), 400
+        manager = agent_state.workspace_manager()
+        try:
+            diff = manager.diff_against_backup(relative)
+        except (safety.PathAccessError, FileNotFoundError, ValueError) as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "path": relative, "diff": diff})
+
+    @app.get("/api/search")
+    def api_search():
+        needle = request.args.get("q", "").strip()
+        if len(needle) < 2:
+            return jsonify({"ok": False, "error": "type at least two characters"}), 400
+        manager = get_state().workspace_manager()
+        hits = manager.search(needle, max_results=80)
+        return jsonify({"ok": True, "query": needle, "hits": hits})
+
+    @app.get("/api/verification")
+    def api_verification():
+        agent_state = get_state()
+        return jsonify(
+            {
+                "ok": True,
+                "verification": agent_state.worker.verification.summary(),
+                "check_command": detect_check_command(agent_state.workspace)[0],
+            }
+        )
+
+    @app.post("/api/verify")
+    def api_verify():
+        """Run the project's own check and record the real exit code.
+
+        The agent's own commands can only be judged from their output, because
+        ``run_command`` reports text and no exit code. This endpoint is the
+        ground truth: it runs the same command itself.
+        """
+        agent_state = get_state()
+        command, reason = detect_check_command(agent_state.workspace)
+        if not command:
+            return jsonify({"ok": False, "error": reason}), 400
+
+        terminal = TerminalManager(
+            agent_state.workspace,
+            timeout=settings.command_timeout,
+            allow_install=False,
+        )
+        result = terminal.run(command)
+        output = (result.stdout or "") + (result.stderr or "")
+        spec = classify_check(command)
+        outcome = parse_outcome(spec, output)
+
+        if result.blocked_reason:
+            ok = None
+        elif result.exit_code == 5 and spec.runner == "pytest":
+            ok = None  # exit code 5 means "no tests collected", not a failure
+        elif result.exit_code is None:
+            ok = False
+        else:
+            ok = result.exit_code == 0
+
+        last_line = next((line for line in reversed(output.strip().splitlines()) if line.strip()), "")
+        agent_state.worker.verification.record_check(
+            command,
+            ok=ok,
+            source="gate",
+            output=output,
+            spec=spec,
+            summary=last_line[:200],
+            ran_tests=outcome.ran_tests,
+        )
+        agent_state.worker.log("info", "gate_check", f"{command} -> exit {result.exit_code}")
+        agent_state.push(
+            {
+                "type": "check",
+                "command": command,
+                "exit_code": result.exit_code,
+                "ok": ok,
+                "output": output[-4000:],
+            }
+        )
+        return jsonify(
+            {
+                "ok": True,
+                "command": command,
+                "reason": reason,
+                "result": result.as_dict(),
+                "verification": agent_state.worker.verification.summary(),
+            }
+        )
+
+    @app.post("/api/stop")
+    def api_stop():
+        agent_state = get_state()
+        stopped = agent_state.worker.cancel()
+        return jsonify({"ok": stopped, "busy": agent_state.busy})
 
     @app.get("/api/models")
     def api_models():
@@ -228,6 +365,7 @@ def create_app() -> Flask:
                 "cursor": latest,
                 "busy": agent_state.busy,
                 "approvals": agent_state.worker.approvals.pending(),
+                "verification": agent_state.worker.verification.summary(),
             }
         )
 

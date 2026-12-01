@@ -8,6 +8,7 @@ import pytest
 
 import safety
 from agent import ApprovalBroker, build_file_tools
+from verification import VerificationTracker
 
 
 class FakeWorker:
@@ -17,6 +18,7 @@ class FakeWorker:
         self.settings = settings
         self.approvals = approvals
         self.events = []
+        self.verification = VerificationTracker()
 
     def log(self, kind, tool="", detail=""):
         self.events.append((kind, tool, detail))
@@ -58,6 +60,10 @@ def test_delete_requires_approval_then_removes(env):
     thread.join(timeout=5)
 
     assert "Deleted old.py" in result
+    # The deletion must reach the verification gate, otherwise a task that only
+    # removes a file could never be judged.
+    assert [c.path for c in worker.verification.changes] == ["old.py"]
+    assert worker.verification.changes[0].kind.value == "deleted"
     assert not (workspace / "old.py").exists()
     # A backup must exist
     backups = list((workspace.parent / "backups").rglob("*old.py*"))

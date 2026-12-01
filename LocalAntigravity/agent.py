@@ -23,9 +23,16 @@ from typing import Any, Callable
 import safety
 from config import Settings
 from conversation import Conversation, ConversationStore
+from verification import ChangeKind, VerificationTracker
 
 #: How many times the same tool call may repeat in one turn before it is blocked.
 MAX_IDENTICAL_CALLS = 3
+
+#: Tools whose success means a file on disk changed.
+WRITE_TOOLS = {"edit_file", "create_file", "delete_file"}
+
+#: Argument names the SDK uses for a target file, most specific first.
+_PATH_ARG_KEYS = ("TargetFile", "AbsolutePath", "Path", "path", "file", "FilePath")
 
 #: Tools the agent needs to inspect a project, not just edit it.
 #: NOTE: ``.lightweight()`` would otherwise install ``BuiltinTools.minimal()``
@@ -140,6 +147,7 @@ def build_file_tools(worker: "AgentWorker", workspace: Path) -> list:
             return "The user declined this deletion. Do not retry it."
         result = manager.delete_file(relative)
         worker.log("info", "deleted", f"{relative} (backup: {result['backup']})")
+        worker.verification.record_change(relative, ChangeKind.DELETED)
         return f"Deleted {relative}. A backup was kept at {result['backup']}."
 
     async def create_folder(path: str) -> str:
@@ -231,6 +239,13 @@ class AgentWorker:
         # Identical tool calls repeated within one turn (loop detection).
         self._call_counts: dict[str, int] = {}
         self._call_lock = threading.Lock()
+        # Deterministic verification gate for the current task.
+        self.verification = VerificationTracker()
+        # Pre-tool facts, keyed by tool-call id, consumed by the post-tool hook.
+        # ToolResult carries no args, so this is the only way to pair the two.
+        self._pending_calls: dict[str, dict] = {}
+        self._current_task = None
+        self.cancelled = False
 
     # -- infrastructure ------------------------------------------------------
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -363,6 +378,75 @@ class AgentWorker:
         except Exception:  # noqa: BLE001 - display only
             return str(tool_call)[:800]
 
+    def _write_target(self, name: str, args: dict) -> str | None:
+        """The file a write tool is about to touch, as an absolute path."""
+        if name not in WRITE_TOOLS or not isinstance(args, dict):
+            return None
+        candidate = None
+        for key in _PATH_ARG_KEYS:
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                candidate = value.strip()
+                break
+        if candidate is None:
+            for value in args.values():
+                if isinstance(value, str) and ("\\" in value or "/" in value):
+                    candidate = value.strip()
+                    break
+        if not candidate:
+            return None
+        path = Path(candidate)
+        if not path.is_absolute() and self.current_workspace:
+            path = Path(self.current_workspace) / path
+        return str(path)
+
+    def _record_tool_outcome(self, pending: dict, error: Any, result: str) -> None:
+        """Feed a finished tool call into the verification gate.
+
+        Only successful calls count as changes, and a write is only recorded
+        when the file on disk actually differs from the pre-call snapshot.
+        """
+        name = pending.get("name", "")
+        failed = bool(error)
+
+        if name in WRITE_TOOLS and not failed:
+            raw = pending.get("path")
+            if raw:
+                path = Path(raw)
+                existed = bool(pending.get("existed"))
+                before = pending.get("stat")
+                if name == "delete_file":
+                    if not path.exists():
+                        self.verification.record_change(path, ChangeKind.DELETED)
+                elif path.exists():
+                    try:
+                        stat = path.stat()
+                        after = (stat.st_mtime_ns, stat.st_size)
+                    except OSError:
+                        after = None
+                    if not existed:
+                        self.verification.record_change(path, ChangeKind.CREATED)
+                    elif after is not None and after != before:
+                        self.verification.record_change(path, ChangeKind.EDITED)
+            return
+
+        if name == "run_command":
+            command = pending.get("command", "")
+            if not command:
+                return
+            if failed:
+                # A command that never ran is not evidence of a failure: record
+                # it as unknown so the task stays unverified rather than failed.
+                self.verification.record_check(
+                    command,
+                    ok=None,
+                    source="agent",
+                    summary=f"command did not run: {str(error)[:120]}",
+                    output=str(error),
+                )
+            else:
+                self.verification.record_command(command, result)
+
     @staticmethod
     def _system_prompt(workspace: Path) -> str:
         """Base prompt plus the workspace map the small model needs."""
@@ -491,6 +575,27 @@ class AgentWorker:
                                 allow=False,
                                 message=f"Access denied: {reason}.",
                             )
+
+                # Remember what this call is about: the post-tool hook receives
+                # a ToolResult with no args, so this is where the facts come from.
+                call_id = getattr(data, "id", "")
+                info = {"name": name, "args": getattr(data, "args", {}) or {}, "at": time.time()}
+                target = worker._write_target(name, info["args"])
+                if target:
+                    info["path"] = target
+                    try:
+                        stat = Path(target).stat()
+                        info["existed"] = True
+                        info["stat"] = (stat.st_mtime_ns, stat.st_size)
+                    except OSError:
+                        info["existed"] = False
+                        info["stat"] = None
+                if name == "run_command":
+                    info["command"] = worker._command_from(data)
+                with worker._call_lock:
+                    worker._pending_calls[call_id or f"{name}:{len(worker._pending_calls)}"] = info
+                    while len(worker._pending_calls) > 64:
+                        worker._pending_calls.pop(next(iter(worker._pending_calls)))
                 return types.HookResult(allow=True)
 
         class ResultHook(hooks_mod.PostToolCallHook):
@@ -503,6 +608,21 @@ class AgentWorker:
                     name,
                     str(error or result)[:1500],
                 )
+
+                call_id = getattr(data, "id", "")
+                with worker._call_lock:
+                    pending = worker._pending_calls.pop(call_id, None)
+                    if pending is None:
+                        # Ids can differ between the two hooks; match by tool name.
+                        for key, value in list(worker._pending_calls.items()):
+                            if value.get("name") == name:
+                                pending = worker._pending_calls.pop(key)
+                                break
+                if pending:
+                    try:
+                        worker._record_tool_outcome(pending, error, str(result))
+                    except Exception as exc:  # noqa: BLE001 - never break the turn
+                        worker.log("error", "verification", f"{type(exc).__name__}: {exc}")
 
         return [ActivityHook(), ResultHook()]
 
@@ -533,10 +653,14 @@ class AgentWorker:
 
         events: thread_queue.Queue = thread_queue.Queue()
         self.current_workspace = str(agent_settings.workspace)
+        self.verification.start_task(agent_settings.workspace)
+        self.cancelled = False
         with self._call_lock:
             self._call_counts.clear()
+            self._pending_calls.clear()
 
         async def runner():
+            self._current_task = asyncio.current_task()
             try:
                 agent = await self._start_agent(agent_settings)
                 response = await agent.chat(message)
@@ -551,17 +675,51 @@ class AgentWorker:
                         full = (await response.text()).strip()
                     except Exception:  # noqa: BLE001
                         full = ""
-                events.put({"type": "done", "text": full})
+                events.put(self._finish_event(full))
+            except asyncio.CancelledError:
+                self.cancelled = True
+                self.log("info", "cancelled", "stopped by the user")
+                events.put(self._finish_event("Stopped by the user.", cancelled=True))
             except Exception as exc:  # noqa: BLE001 - surfaced to the UI
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 self.log("error", "chat", self.last_error)
                 events.put({"type": "error", "error": self.last_error})
+            finally:
+                self._current_task = None
 
         def _drain():
             asyncio.run_coroutine_threadsafe(runner(), self._ensure_loop())
 
         threading.Thread(target=_drain, name="agent-submit", daemon=True).start()
         return events
+
+    def _finish_event(self, text: str, cancelled: bool = False) -> dict:
+        """Build the closing event, with a deterministic verdict attached.
+
+        When the gate cannot back up the turn, the shortfall is appended to the
+        message itself so it survives into the conversation history.
+        """
+        evaluation = self.verification.evaluate()
+        self.log("info", "verification", f"{evaluation.status.value}: {evaluation.headline()}")
+        note = evaluation.note()
+        final = f"{text}\n\n{note}".strip() if note else text
+        payload = {"type": "done", "text": final, "verification": evaluation.as_dict()}
+        if cancelled:
+            payload["cancelled"] = True
+        return payload
+
+    def cancel(self) -> bool:
+        """Stop the running turn. Returns False when nothing is running."""
+        loop = self._loop
+        task = self._current_task
+        if loop is None or task is None or task.done():
+            return False
+        try:
+            loop.call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            return False
+        self.approvals.decline_all()
+        return True
 
     def shutdown(self) -> None:
         self.approvals.decline_all()

@@ -140,7 +140,9 @@ class WorkspaceManager:
         try:
             return str(path.relative_to(self.root)).replace("\\", "/")
         except ValueError:
-            return str(path)
+            # Not inside the workspace (often already relative): normalise the
+            # separators anyway, or backup lookups silently miss on Windows.
+            return str(path).replace("\\", "/")
 
     # -- inspection ----------------------------------------------------------
     def iter_files(self, limit: int = 4000):
@@ -185,6 +187,68 @@ class WorkspaceManager:
             rel = self.relative(path)
             entries.append({"path": rel, "name": path.name, "is_dir": False})
         return entries
+
+    def nested_tree(self, max_entries: int = 800) -> list[dict]:
+        """The workspace as a directory tree: dirs first, then files."""
+        root: dict = {"children": {}}
+        for path in self.iter_files(limit=max_entries):
+            rel = self.relative(path)
+            parts = rel.split("/")
+            node = root
+            prefix = ""
+            for part in parts[:-1]:
+                prefix = f"{prefix}/{part}" if prefix else part
+                node = node["children"].setdefault(
+                    part, {"name": part, "path": prefix, "type": "dir", "children": {}}
+                )
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            node["children"][parts[-1]] = {
+                "name": parts[-1],
+                "path": rel,
+                "type": "file",
+                "size": size,
+                "language": LANGUAGE_BY_EXT.get(path.suffix.lower(), ""),
+            }
+        return self._sorted_nodes(root["children"])
+
+    def _sorted_nodes(self, children: dict) -> list[dict]:
+        nodes = []
+        for node in sorted(children.values(), key=lambda n: (n["type"] != "dir", n["name"].lower())):
+            if node["type"] == "dir":
+                nodes.append(
+                    {
+                        "name": node["name"],
+                        "path": node["path"],
+                        "type": "dir",
+                        "children": self._sorted_nodes(node["children"]),
+                    }
+                )
+            else:
+                nodes.append(node)
+        return nodes
+
+    def latest_backup(self, relative: str) -> Path | None:
+        """The newest backup of a workspace file, if one exists."""
+        name = self.relative(Path(relative)).replace("/", "__")
+        matches = [p for p in self.backups_dir.glob(f"**/{name}") if p.is_file()]
+        if not matches:
+            return None
+        return max(matches, key=lambda p: p.stat().st_mtime)
+
+    def diff_against_backup(self, relative: str) -> str:
+        """Unified diff between the newest backup and the current file."""
+        path = self.resolve(relative, must_exist=True)
+        backup = self.latest_backup(relative)
+        if backup is None:
+            return ""
+        before = backup.read_text(encoding="utf-8", errors="replace")
+        after = path.read_text(encoding="utf-8", errors="replace")
+        if before == after:
+            return ""
+        return self.diff(before, after, self.relative(path))
 
     def dependencies(self) -> dict:
         """Best-effort dependency discovery for the languages we support."""
