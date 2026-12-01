@@ -18,8 +18,12 @@ class PermissionLevel(str, enum.Enum):
     """Ordered capability levels for the agent."""
 
     READ_ONLY = "read_only"
-    STANDARD = "standard"  # file creation/modification inside the workspace
-    TRUSTED = "trusted"  # standard + terminal commands (still filtered)
+    # Files + terminal. Safe commands (tests, git status, python file.py) run
+    # directly; anything else asks the user first.
+    STANDARD = "standard"
+    # Same, but risky commands are auto-approved. Destructive commands are still
+    # refused at every level.
+    TRUSTED = "trusted"
 
     @classmethod
     def parse(cls, value: str) -> "PermissionLevel":
@@ -34,6 +38,12 @@ class PermissionLevel(str, enum.Enum):
 
     @property
     def allows_commands(self) -> bool:
+        """True when the level may run terminal commands at all."""
+        return self in (PermissionLevel.STANDARD, PermissionLevel.TRUSTED)
+
+    @property
+    def auto_approves_commands(self) -> bool:
+        """True when risky commands skip the approval prompt."""
         return self is PermissionLevel.TRUSTED
 
 

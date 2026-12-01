@@ -24,7 +24,29 @@ import safety
 from config import Settings
 from conversation import Conversation, ConversationStore
 
-PROMPT_BUDGET_CHARS = 90_000
+#: How many times the same tool call may repeat in one turn before it is blocked.
+MAX_IDENTICAL_CALLS = 3
+
+#: Tools the agent needs to inspect a project, not just edit it.
+#: NOTE: ``.lightweight()`` would otherwise install ``BuiltinTools.minimal()``
+#: (run_command, view_file, create_file, edit_file) and silently drop directory
+#: listing and search, which forces the model to guess paths.
+def enabled_tools_for(level: safety.PermissionLevel) -> list:
+    """The builtin tools exposed to the model at a given permission level."""
+    from google.antigravity import types
+
+    tools = [
+        types.BuiltinTools.VIEW_FILE,
+        types.BuiltinTools.LIST_DIR,
+        types.BuiltinTools.SEARCH_DIR,
+        types.BuiltinTools.FIND_FILE,
+    ]
+    if level.allows_writes:
+        tools += [types.BuiltinTools.CREATE_FILE, types.BuiltinTools.EDIT_FILE]
+    if level.allows_commands:
+        tools.append(types.BuiltinTools.RUN_COMMAND)
+    tools += [types.BuiltinTools.ASK_QUESTION, types.BuiltinTools.FINISH]
+    return tools
 
 
 @dataclass
@@ -55,6 +77,12 @@ Rules:
 5. If a tool is denied, do not retry it; explain what you need instead.
 6. When you finish, state exactly which files changed and what you verified.
 7. Keep replies short. The user is waiting on a CPU-only machine.
+8. NEVER edit a test file to make a failing test pass. Fix the code the test exercises.
+   Read the test first: whatever it imports is the file to open and change.
+9. If a test still fails after one attempt, re-read the file before editing again.
+   Never repeat an identical edit; if it was blocked or failed, change your approach.
+10. Do not claim a task is complete unless you ran a test or check and saw it pass.
+    Report the exact command you ran and its result.
 """
 
 
@@ -139,6 +167,8 @@ class ApprovalBroker:
         self._lock = threading.Lock()
         self._counter = 0
         self.auto_approve = False
+        # Per-instance (previously a class attribute shared by every broker).
+        self._decisions: dict[str, bool] = {}
 
     def request(self, tool: str, detail: str, timeout: float = 300.0) -> bool:
         if self.auto_approve:
@@ -160,8 +190,6 @@ class ApprovalBroker:
             self._pending.pop(request_id, None)
             self._events.pop(request_id, None)
         return bool(decided and verdict)
-
-    _decisions: dict[str, bool] = {}
 
     def resolve(self, request_id: str, approved: bool) -> bool:
         with self._lock:
@@ -200,6 +228,9 @@ class AgentWorker:
         self.last_error: str | None = None
         self.current_workspace: str | None = None
         self._activity_hook = None
+        # Identical tool calls repeated within one turn (loop detection).
+        self._call_counts: dict[str, int] = {}
+        self._call_lock = threading.Lock()
 
     # -- infrastructure ------------------------------------------------------
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -256,21 +287,10 @@ class AgentWorker:
             ]
             return [policy.deny_all()] + [policy.allow(tool, name="read_only") for tool in allowed]
 
-        if level is safety.PermissionLevel.STANDARD:
-            denied = [
-                policy.deny(
-                    types.BuiltinTools.RUN_COMMAND.value,
-                    name="terminal_disabled",
-                    reason="Terminal is disabled at the 'standard' permission level.",
-                ),
-            ]
-            return denied + [
-                policy.allow(tool, name="standard")
-                for tool in file_tools + write_tools + ["delete_file", "create_folder"]
-            ] + [policy.allow(types.BuiltinTools.ASK_QUESTION.value, name="standard"),
-                 policy.allow(types.BuiltinTools.FINISH.value, name="standard")]
+        # STANDARD and TRUSTED both expose the terminal; they differ only in
+        # whether a risky command is auto-approved.
+        auto_approve_risky = level.auto_approves_commands
 
-        # TRUSTED: file tools plus terminal behind classification + approval.
         async def approve_command(tool_call, reason: str = "") -> bool:
             detail = self._describe_tool_call(tool_call)
             command = self._command_from(tool_call)
@@ -286,6 +306,10 @@ class AgentWorker:
                 self.log("info", "command_auto_approved", command)
                 return True
 
+            if auto_approve_risky:
+                self.log("info", "command_trusted", f"{command}\n({verdict.reason})")
+                return True
+
             self.log("info", "approval_requested", f"{command}\n({verdict.reason})")
             approved = await asyncio.to_thread(
                 self.approvals.request, "run_command", f"{command}\n({verdict.reason})", 300.0
@@ -293,16 +317,32 @@ class AgentWorker:
             self.log("info", "approval_" + ("granted" if approved else "denied"), command)
             return approved
 
-        return [
+        rules = [
             policy.ask_user(
                 types.BuiltinTools.RUN_COMMAND.value,
                 handler=approve_command,
                 name="confirm_commands",
-                reason="Terminal commands require approval.",
-            ),
-            policy.allow("*", name="trusted"),
-            policy.allow("delete_file", name="delete_needs_confirmation"),
+                reason="Terminal commands are classified; risky ones require approval.",
+            )
         ]
+        if level is safety.PermissionLevel.STANDARD:
+            # Explicit allows: only the coding toolset, no image/web/subagents.
+            rules += [
+                policy.allow(tool, name="standard")
+                for tool in file_tools + write_tools + ["delete_file", "create_folder"]
+            ]
+            # run_command is already covered by the ask_user rule above; adding
+            # an explicit allow() for the same tool would shadow it.
+            rules += [
+                policy.allow(types.BuiltinTools.ASK_QUESTION.value, name="standard"),
+                policy.allow(types.BuiltinTools.FINISH.value, name="standard"),
+            ]
+        else:
+            rules += [
+                policy.allow("*", name="trusted"),
+                policy.allow("delete_file", name="delete_needs_confirmation"),
+            ]
+        return rules
 
     @staticmethod
     def _command_from(tool_call: Any) -> str:
@@ -342,9 +382,13 @@ class AgentWorker:
         return (
             f"{SYSTEM_PROMPT}\n"
             f"WORKSPACE ROOT: {workspace}\n"
-            "Always pass RELATIVE paths (for example 'app.py' or 'src/app.py'). "
-            "Never invent a path and never use paths outside the workspace.\n"
-            "Files that exist right now:\n"
+            "File tools take ABSOLUTE paths. Build them from the root above, e.g.\n"
+            f"  {workspace / 'app.py'}\n"
+            "Relative paths such as 'app.py' are rejected. Never invent a path, and\n"
+            "never use a path outside the workspace root.\n"
+            "If a search returns nothing, widen it (search the workspace root, or\n"
+            "list the directory) instead of repeating the same call.\n"
+            "Files that exist right now (may be truncated for large projects):\n"
             f"{listing}\n"
         )
 
@@ -371,10 +415,15 @@ class AgentWorker:
             self.settings.num_ctx,
         )
 
+        from google.antigravity import types as ag_types
+
         config = LocalOpenAIAgentConfig(
             model=agent_settings.model,
             base_url=bridge.base_url,
             workspaces=[str(agent_settings.workspace)],
+            capabilities=ag_types.CapabilitiesConfig(
+                enabled_tools=enabled_tools_for(agent_settings.permission)
+            ),
             policies=self.build_policies(agent_settings),
             system_instructions=self._system_prompt(agent_settings.workspace),
             hooks=self._make_hooks(),
@@ -402,6 +451,25 @@ class AgentWorker:
                 name = getattr(data, "name", "tool")
                 detail = worker._describe_tool_call(data)
                 worker.log("tool", name, detail)
+
+                # Loop breaker: a small model will happily repeat the same
+                # failing call forever. Allow a couple of retries, then say so.
+                signature = f"{name}:{json.dumps(getattr(data, 'args', {}), sort_keys=True, default=str)}"
+                with worker._call_lock:
+                    worker._call_counts[signature] = worker._call_counts.get(signature, 0) + 1
+                    repeats = worker._call_counts[signature]
+                if repeats > MAX_IDENTICAL_CALLS:
+                    worker.log("error", "loop_blocked", detail)
+                    return types.HookResult(
+                        allow=False,
+                        message=(
+                            "Blocked: you have already made this exact call "
+                            f"{repeats - 1} times and the result will not change. "
+                            "Do something different: widen the search (use the "
+                            "workspace root instead of a subfolder), list the "
+                            "directory, or answer with what you know."
+                        ),
+                    )
 
                 workspace = worker.current_workspace
                 if workspace:
@@ -465,6 +533,8 @@ class AgentWorker:
 
         events: thread_queue.Queue = thread_queue.Queue()
         self.current_workspace = str(agent_settings.workspace)
+        with self._call_lock:
+            self._call_counts.clear()
 
         async def runner():
             try:
@@ -486,9 +556,6 @@ class AgentWorker:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 self.log("error", "chat", self.last_error)
                 events.put({"type": "error", "error": self.last_error})
-
-        class _Done:
-            pass
 
         def _drain():
             asyncio.run_coroutine_threadsafe(runner(), self._ensure_loop())

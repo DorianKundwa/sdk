@@ -10,9 +10,15 @@ def test_permission_levels_are_ordered():
     standard = safety.PermissionLevel.parse("standard")
     trusted = safety.PermissionLevel.parse("trusted")
 
-    assert not read_only.allows_writes
-    assert standard.allows_writes and not standard.allows_commands
+    assert not read_only.allows_writes and not read_only.allows_commands
+    assert standard.allows_writes and standard.allows_commands
     assert trusted.allows_writes and trusted.allows_commands
+
+
+def test_only_trusted_auto_approves_risky_commands():
+    assert not safety.PermissionLevel.STANDARD.auto_approves_commands
+    assert safety.PermissionLevel.TRUSTED.auto_approves_commands
+    assert not safety.PermissionLevel.READ_ONLY.auto_approves_commands
 
 
 def test_unknown_permission_falls_back_to_standard():

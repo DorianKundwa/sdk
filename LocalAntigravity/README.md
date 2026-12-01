@@ -32,6 +32,10 @@ Measured on the target machine (HP ProBook x360 435 G7, Ryzen 7 PRO 4750U, 16 GB
 Not tested: sustained multi-minute generation under thermal load, and the IDE extension
 option described in the IDE report (not installed, needs your approval).
 
+Known limit: the 3B model is reliable on single-file tasks but not yet on *multi-file target
+selection* ("find the source of this failure among dozens of files"). Real runs and the
+failure modes are recorded in [docs/RELIABILITY.md](docs/RELIABILITY.md).
+
 ## Architecture
 
 ```
@@ -108,8 +112,13 @@ Stops the recorded server process (and its children) and unloads models from RAM
 | Level | Can do |
 |---|---|
 | `read_only` | list, search, read files |
-| `standard` | + create and edit files (default) |
-| `trusted` | + run terminal commands |
+| `standard` *(default)* | + create/edit/delete files, run **safe** commands (tests, lint, `git status`) automatically; anything risky asks first |
+| `trusted` | + risky commands auto-approved (nothing is asked); destructive commands still refused |
+
+`standard` can run the test suite, which is what makes the implement → test → repair loop
+work without prompting you for every `pytest` run. Destructive commands (`format`,
+registry edits, privilege elevation, piping downloads into a shell) are refused at **every**
+level, including `trusted`.
 
 3. **Ask for work.** Good prompts are concrete:
    * "Read app.py and test_app.py, then add a `due_date` field to the task model and update the tests."
@@ -125,8 +134,15 @@ console it prompts `[y/N]`.
 
 ### Extra tools the agent has
 
-Beyond the SDK's `view_file`, `create_file`, `edit_file`, `list_directory` and `run_command`,
-this project registers two more (`agent.py` → `build_file_tools`):
+The agent is given the full coding toolset — `view_file`, `list_directory`,
+`search_directory`, `find_file`, `create_file`, `edit_file`, `run_command` — explicitly via
+`CapabilitiesConfig(enabled_tools=...)`. This matters: the SDK's `.lightweight()` preset
+would otherwise install `BuiltinTools.minimal()` (only `view_file`, `create_file`,
+`edit_file`, `run_command`) and silently remove directory listing and search, leaving the
+model to guess file paths. A regression test (`tests/test_agent_config.py`) builds a real
+config and asserts those tools survive the preset.
+
+Beyond that, this project registers two more tools (`agent.py` → `build_file_tools`):
 
 * `delete_file(path)` — confirmation required, backup kept,
 * `create_folder(path)` — creates nested folders inside the project.
@@ -187,7 +203,7 @@ ANTIGRAVITY_WEB_PORT=8765
 ## Tests
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests -q            # 63 passed, 1 skipped
+.venv\Scripts\python.exe -m pytest tests -q            # 80 passed, 1 skipped
 ```
 
 The slow real-model test is opt-in:
@@ -260,7 +276,7 @@ LocalAntigravity/
   conversation.py      JSON conversation history
   web/                 Flask app, template, static assets
   scripts/             setup / launch / shutdown / diagnostics / models
-  tests/               63 unit tests + opt-in real-model test
+  tests/               80 unit tests + opt-in real-model test
   docs/                IDE compatibility report, benchmark report
   workspace/demo_project/  small Flask project to try the agent on
 ```
