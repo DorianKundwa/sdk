@@ -62,9 +62,12 @@ class Activity:
     kind: str  # "tool" | "result" | "info" | "error" | "thinking"
     tool: str = ""
     detail: str = ""
+    #: Monotonic counter so the UI can pick up only new entries.
+    seq: int = 0
 
     def as_dict(self) -> dict:
         return {
+            "seq": self.seq,
             "timestamp": self.timestamp,
             "time": time.strftime("%H:%M:%S", time.localtime(self.timestamp)),
             "kind": self.kind,
@@ -239,6 +242,7 @@ class AgentWorker:
         # Identical tool calls repeated within one turn (loop detection).
         self._call_counts: dict[str, int] = {}
         self._call_lock = threading.Lock()
+        self._activity_seq = 0
         # Deterministic verification gate for the current task.
         self.verification = VerificationTracker()
         # Pre-tool facts, keyed by tool-call id, consumed by the post-tool hook.
@@ -269,7 +273,10 @@ class AgentWorker:
         return asyncio.run_coroutine_threadsafe(coro, loop)
 
     def log(self, kind: str, tool: str = "", detail: str = "") -> None:
-        entry = Activity(timestamp=time.time(), kind=kind, tool=tool, detail=detail)
+        self._activity_seq += 1
+        entry = Activity(
+            timestamp=time.time(), kind=kind, tool=tool, detail=detail, seq=self._activity_seq
+        )
         self.activity.append(entry)
         del self.activity[:-200]
         try:

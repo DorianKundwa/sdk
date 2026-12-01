@@ -23,7 +23,9 @@ Measured on the target machine (HP ProBook x360 435 G7, Ryzen 7 PRO 4750U, 16 GB
 | Agent-driven file **deletion**, always confirmed | **Working** | live run deleted `scratch.txt` via the custom tool; backup kept |
 | Conversation history in the UI | **Working** | `logs/conversations/*.json`, sidebar list, click to reload |
 | Terminal with policy + approval | **Working** | safe commands auto-approved, risky ones blocked/asked |
-| Web UI (chat, models, project, activity, approvals) | **Working** | live chat turn answered through `/api/chat` |
+| Multi-panel workspace UI (explorer, editor, agent, terminal) | **Working** | loaded in a real browser: tree, tabs, syntax highlighting, model list, stage strip, no console errors |
+| Verification gate (deterministic pass/fail per task) | **Working** | 49 automated tests; “Run check” ran pytest for real (exit 0) and rendered `tests, gate` |
+| Stop a running task | **Working** | `/api/stop` cancels the turn; covered by tests, not yet exercised against a 2-minute generation |
 | Offline operation | **Working** | full fix+test cycle with all outbound HTTP routed to a dead proxy |
 | Antigravity **IDE** using a local model | **Not supported** | see [docs/ANTIGRAVITY_IDE.md](docs/ANTIGRAVITY_IDE.md) |
 | Model speeds | **Measured** | 5–8.4 tok/s (3B), 2–3.8 tok/s (7B) depending on system load |
@@ -152,7 +154,7 @@ than a vague one; the 3B model is a good pair programmer, not an architect.
 
 ### Approvals
 
-At `trusted` level every terminal command is classified first:
+At `standard` and `trusted` every terminal command is classified first:
 
 * **safe** (`pytest`, `git status`, `python x.py`, …) → runs automatically,
 * **needs approval** (installs, deletes, unknown binaries) → the UI shows an *Allow / Deny*
@@ -162,6 +164,87 @@ At `trusted` level every terminal command is classified first:
 File tools are additionally restricted to the workspace, and credential/IDE/system paths
 (`C:\Windows`, `C:\Program Files`, `.ssh`, `.aws`, browser profiles, `AppData\…\Antigravity`,
 `.env`) are refused even inside it.
+
+## Workspace UI
+
+The web interface is a four-panel coding workspace, not a chat page:
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ LA Local Antigravity   workspace/        permission ▾   panel toggles    │
+├────┬─────────────────┬────────────────────────────┬──────────────────────┤
+│ ▣  │ EXPLORER     ⟳  │  test_app.py ×  app.py ×   │ Agent    model ▾  +  │
+│ ⌕  │ ▾ demo_project  │ ────────────────────────── │ Inspecting→Planning  │
+│ ⟳  │    app.py       │  1  from app import ...    │ →Editing→Testing→…   │
+│ ✓  │    test_app.py  │  2  def test_count():      │  messages, tool cards│
+│    │ HISTORY         │                            │  approvals, verdict  │
+│    │                 ├────────────────────────────┤  composer  Send/Stop │
+│ ⚙  │                 │ Terminal│Tests│Problems│Log│                      │
+├────┴─────────────────┴────────────────────────────┴──────────────────────┤
+│ ● ollama 0.40.19  qwen2.5-coder:3b  standard    ⚠ unverified  workspace  │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+What each part does, and the endpoint behind it:
+
+| Panel | Actions | Backed by |
+|---|---|---|
+| Explorer | expand/collapse folders, open files, refresh | `GET /api/tree` |
+| Search | full-text search across the project | `GET /api/search?q=` |
+| Editor | tabs, line numbers, syntax highlighting, diff against the last backup | `GET /api/file`, `GET /api/diff` |
+| Agent | chat, model switch, live tool cards, approvals, stop | `/api/chat`, `/api/events`, `/api/approve`, `/api/stop` |
+| Terminal / Tests / Problems / Log | command output, check results, errors, full activity | `GET /api/activity`, `/api/verification` |
+| Status bar | ollama state, model, permission, verification verdict, workspace | `GET /api/state` |
+
+The stage strip (*Inspecting → Planning → Editing → Running tests → Fixing → Verifying*) is
+derived from the actual tool events of the current turn. Nothing advances on a timer, and no
+progress is invented: an unvisited stage stays grey.
+
+No frontend framework or CDN is used — one stylesheet, one script, no build step. Syntax
+highlighting is a ~90-line tokeniser in `web/static/app.js` (no highlight.js), so the UI
+loads instantly and works offline.
+
+Keyboard: `Ctrl+B` toggles the explorer, `Ctrl+J` the agent panel, `Enter` sends,
+`Shift+Enter` newlines. Under 980 px wide the agent panel stacks below the editor rather
+than disappearing.
+
+## Verification gate
+
+A task is judged by fixed rules, never by asking the model whether it finished.
+
+Every turn records two things: the files that changed, and the checks that ran.
+
+* Changes come from the pre-tool arguments of `edit_file` / `create_file` / `delete_file`,
+  confirmed against the filesystem (a write that changed nothing is not a change).
+  `ToolResult` carries no arguments, so the two hooks are paired by tool-call id.
+* Checks are classified by pattern: test runs (`pytest`, `npm test`, `flutter test`, …),
+  syntax checks (`py_compile`, `compileall`, `node --check`), type checkers (`mypy`, `tsc`),
+  and linters (`ruff`, `eslint`). `python app.py`, `git status` and friends prove nothing.
+
+Then one of four verdicts:
+
+| Verdict | Rule |
+|---|---|
+| `no_changes` | nothing was modified |
+| `failed` | a check that ran *after* a change reported failure |
+| `verified` | every change is covered by a check that ran after it |
+| `unverified` | changes exist that no passing check covers |
+
+A check only covers a change if it is capable of exercising it: a Python suite covers `.py`
+files, not `.js`; `py_compile a.py` covers `a.py` only. A test run that collected no tests
+covers nothing, and a command that failed to start is recorded as *unknown*, not as a
+failure. When the verdict is not `verified`, a short deterministic note is appended to the
+agent's reply, so the claim and its caveat stay together in the history.
+
+**Run check** (`POST /api/verify`) is the ground truth: it runs the project's own command
+through `terminal_manager` and reads the real exit code, because the SDK's `run_command`
+returns text with no exit status. Exit code 5 from pytest ("no tests collected") is recorded
+as *unknown* rather than as a failure.
+
+Deliberate limitation: a green suite is treated as covering changed source files of the same
+language. That is an assumption, so a verdict is reported as coverage rather than proof that
+the whole application works — and `verified (syntax only)` is shown distinctly from
+`verified`.
 
 ## Models
 
@@ -203,7 +286,7 @@ ANTIGRAVITY_WEB_PORT=8765
 ## Tests
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests -q            # 80 passed, 1 skipped
+.venv\Scripts\python.exe -m pytest tests -q            # 143 passed, 1 skipped
 ```
 
 The slow real-model test is opt-in:
@@ -267,16 +350,17 @@ after a major version bump.
 LocalAntigravity/
   main.py              CLI: chat, ask, serve, models, bench, doctor
   config.py            settings from .env, tuned defaults
-  agent.py             SDK agent, policies, approvals, activity log
+  agent.py             SDK agent, policies, approvals, activity log, cancel
+  verification.py      deterministic verification gate (changes, checks, verdict)
   ollama_bridge.py     OpenAI-compatible adapter (text tool calls -> tool_calls)
   safety.py            permission levels, path guards, command classification
   workspace_manager.py project scan, file ops, backups, diffs
   terminal_manager.py  controlled subprocess execution
   model_manager.py     list/pull/use/remove/info/benchmark
   conversation.py      JSON conversation history
-  web/                 Flask app, template, static assets
+  web/                 Flask app + the four-panel workspace UI
   scripts/             setup / launch / shutdown / diagnostics / models
-  tests/               80 unit tests + opt-in real-model test
+  tests/               143 unit tests + opt-in real-model test
   docs/                IDE compatibility report, benchmark report
   workspace/demo_project/  small Flask project to try the agent on
 ```

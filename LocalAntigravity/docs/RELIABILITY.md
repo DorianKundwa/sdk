@@ -44,3 +44,52 @@ visible rather than silent.
    import graph (which module the test imports) before it chooses a file.
 4. **Re-test the same scenario with `qwen2.5-coder:7b`** to quantify how much of this is
    model size. At ~3.8 tok/s a run takes 4–6 minutes, so it has not been done yet.
+
+---
+
+## Stage 3 (P2): the verification gate
+
+Implemented in `verification.py` and wired through `agent.py`. It answers one question with
+fixed rules: *did anything prove that this turn worked?*
+
+What is verified:
+
+* 49 automated tests (39 unit, 10 driving the real pre/post tool hooks, 15 API tests).
+  They are built from output captured on this machine — a real passing pytest run, a real
+  failing one, and a real `no tests ran` — not from invented strings.
+* A live check through the UI: **Run check** executed
+  `python -m pytest -q` in the demo workspace, got exit 0 (`2 passed in 0.54s`), and the
+  Tests pane rendered it as `tests, gate → passed`; `logs/activity.jsonl` recorded
+  `gate_check … -> exit 0`.
+
+What is **not** yet verified:
+
+* The gate has not been exercised end-to-end on a *failing* real agent turn in the UI.
+  The failure path is covered by tests and by the earlier probe runs, not by a fresh
+  live run since the redesign.
+* `POST /api/stop` is covered by tests (cancels the asyncio task), but has not been used
+  against a real multi-minute generation.
+* The diff view is covered by an API test; it has not been opened on a file that the agent
+  edited in a live session.
+
+Known weakness, unchanged: a green suite is treated as covering changed source files of the
+same language. That is an assumption about the project, not proof of correctness, so the UI
+distinguishes `verified` from `verified (syntax only)`.
+
+## Still outstanding from the plan
+
+1. **Multi-file target selection (P3).** Nothing in this stage improved the 3B's ability to
+   choose the right file; the gate now makes the resulting failure *visible* instead of
+   silent, which is the honest gain.
+2. **7B benchmark.** Not run. It needs your approval, and a run takes 4–6 minutes.
+
+## UI notes
+
+The interface was loaded in a real browser and exercised: explorer tree with folder counts
+and type badges, opening `test_app.py` (tab, 11-line gutter, 18 highlighted tokens, footer
+correctly reading `Python · 11 lines · test`), the agent panel with the live model list and
+stage strip, and the verification renderer in both `unverified` and `verified` states.
+No console errors and no failed requests.
+
+Not inspected: pixel-level appearance at each breakpoint, and the diff/approval UI with a
+real pending request open.
