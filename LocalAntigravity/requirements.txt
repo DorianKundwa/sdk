@@ -1,0 +1,5 @@
+# Python 3.10+ required (google-antigravity constraint). Tested on 3.12.
+google-antigravity==0.1.24
+flask>=3.0
+python-dotenv>=1.0
+pytest>=8.0

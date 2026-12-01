@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Demo tasks</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 620px; margin: 60px auto; color: #222; }
+    h1 { font-size: 22px; }
+    li { padding: 6px 0; }
+    .done { color: #888; text-decoration: line-through; }
+    .summary { margin-top: 18px; color: #555; }
+  </style>
+</head>
+<body>
+  <h1>Tasks</h1>
+  <ul>
+    {% for task in tasks %}
+      <li class="{{ 'done' if task.done else '' }}">{{ task.title }}</li>
+    {% endfor %}
+  </ul>
+  <p class="summary">{{ done }} of {{ tasks|length }} complete</p>
+</body>
+</html>

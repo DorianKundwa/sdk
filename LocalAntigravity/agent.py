@@ -1,0 +1,450 @@
+"""The coding agent: Antigravity SDK + local Ollama model + safety policies.
+
+The SDK supplies the agent loop, builtin file/terminal tools and context
+management. This module adds:
+
+  * our permission levels translated into SDK policies,
+  * a path guard hook (defence in depth on top of ``workspaces``),
+  * per-command approval,
+  * an activity log the UI can display,
+  * a background event loop so a Flask request never blocks the agent.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import safety
+from config import Settings
+from conversation import Conversation, ConversationStore
+
+PROMPT_BUDGET_CHARS = 90_000
+
+
+@dataclass
+class Activity:
+    timestamp: float
+    kind: str  # "tool" | "result" | "info" | "error" | "thinking"
+    tool: str = ""
+    detail: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "timestamp": self.timestamp,
+            "time": time.strftime("%H:%M:%S", time.localtime(self.timestamp)),
+            "kind": self.kind,
+            "tool": self.tool,
+            "detail": self.detail[:1500],
+        }
+
+
+SYSTEM_PROMPT = """You are a local coding assistant running fully offline on the user's laptop.
+You work inside a single project workspace and you are driven by a small local model.
+
+Rules:
+1. Inspect before you change: list the directory or read the relevant file first.
+2. Make the smallest change that fully solves the task. Prefer editing existing files.
+3. Never invent file contents you have not read.
+4. After changing code, run the project's tests or a quick syntax check when a terminal is available.
+5. If a tool is denied, do not retry it; explain what you need instead.
+6. When you finish, state exactly which files changed and what you verified.
+7. Keep replies short. The user is waiting on a CPU-only machine.
+"""
+
+
+@dataclass
+class AgentSettings:
+    model: str
+    workspace: Path
+    permission: safety.PermissionLevel
+    num_ctx: int = 16384
+    max_tokens: int = 2048
+    temperature: float = 0.15
+
+    @classmethod
+    def from_config(cls, settings: Settings, workspace: Path | None = None) -> "AgentSettings":
+        return cls(
+            model=settings.active_model(),
+            workspace=(workspace or settings.workspace_root).resolve(),
+            permission=safety.PermissionLevel.parse(settings.permission_level),
+            num_ctx=settings.num_ctx,
+            max_tokens=settings.max_tokens,
+            temperature=settings.temperature,
+        )
+
+
+class ApprovalBroker:
+    """Thread-safe queue of pending approvals for terminal commands."""
+
+    def __init__(self):
+        self._pending: dict[str, dict] = {}
+        self._events: dict[str, threading.Event] = {}
+        self._lock = threading.Lock()
+        self._counter = 0
+        self.auto_approve = False
+
+    def request(self, tool: str, detail: str, timeout: float = 300.0) -> bool:
+        if self.auto_approve:
+            return True
+        with self._lock:
+            self._counter += 1
+            request_id = f"req-{self._counter}-{int(time.time())}"
+            event = threading.Event()
+            self._events[request_id] = event
+            self._pending[request_id] = {
+                "id": request_id,
+                "tool": tool,
+                "detail": detail[:2000],
+                "created_at": time.time(),
+            }
+        decided = event.wait(timeout)
+        with self._lock:
+            verdict = self._decisions.pop(request_id, False) if decided else False
+            self._pending.pop(request_id, None)
+            self._events.pop(request_id, None)
+        return bool(decided and verdict)
+
+    _decisions: dict[str, bool] = {}
+
+    def resolve(self, request_id: str, approved: bool) -> bool:
+        with self._lock:
+            event = self._events.get(request_id)
+            if not event:
+                return False
+            self._decisions[request_id] = approved
+            event.set()
+            return True
+
+    def pending(self) -> list[dict]:
+        with self._lock:
+            return list(self._pending.values())
+
+    def decline_all(self) -> None:
+        with self._lock:
+            for request_id, event in list(self._events.items()):
+                self._decisions[request_id] = False
+                event.set()
+
+
+class AgentWorker:
+    """Owns one Antigravity agent on a private asyncio loop."""
+
+    def __init__(self, settings: Settings, stores: ConversationStore | None = None):
+        self.settings = settings
+        self.conversations = stores or ConversationStore(settings.conversations_dir)
+        self.approvals = ApprovalBroker()
+        self.activity: list[Activity] = []
+        self.current: Conversation | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._agent = None
+        self._signature: tuple | None = None
+        self._lock = threading.RLock()
+        self.last_error: str | None = None
+        self.current_workspace: str | None = None
+        self._activity_hook = None
+
+    # -- infrastructure ------------------------------------------------------
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop and self._loop.is_running():
+                return self._loop
+            self._loop = asyncio.new_event_loop()
+            self._thread = threading.Thread(
+                target=self._run_loop, name="agent-loop", daemon=True
+            )
+            self._thread.start()
+            return self._loop
+
+    def _run_loop(self) -> None:
+        assert self._loop is not None
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def _submit(self, coro):
+        loop = self._ensure_loop()
+        return asyncio.run_coroutine_threadsafe(coro, loop)
+
+    def log(self, kind: str, tool: str = "", detail: str = "") -> None:
+        entry = Activity(timestamp=time.time(), kind=kind, tool=tool, detail=detail)
+        self.activity.append(entry)
+        del self.activity[:-200]
+        try:
+            with (self.settings.logs_dir / "activity.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry.as_dict()) + "\n")
+        except OSError:
+            pass
+
+    # -- policies ------------------------------------------------------------
+    def build_policies(self, agent_settings: AgentSettings) -> list:
+        from google.antigravity.hooks import policy
+        from google.antigravity import types
+
+        level = agent_settings.permission
+        file_tools = [
+            types.BuiltinTools.VIEW_FILE.value,
+            types.BuiltinTools.LIST_DIR.value,
+            types.BuiltinTools.SEARCH_DIR.value,
+            types.BuiltinTools.FIND_FILE.value,
+        ]
+        write_tools = [
+            types.BuiltinTools.CREATE_FILE.value,
+            types.BuiltinTools.EDIT_FILE.value,
+        ]
+
+        if level is safety.PermissionLevel.READ_ONLY:
+            allowed = file_tools + [
+                types.BuiltinTools.ASK_QUESTION.value,
+                types.BuiltinTools.FINISH.value,
+            ]
+            return [policy.deny_all()] + [policy.allow(tool, name="read_only") for tool in allowed]
+
+        if level is safety.PermissionLevel.STANDARD:
+            denied = [
+                policy.deny(
+                    types.BuiltinTools.RUN_COMMAND.value,
+                    name="terminal_disabled",
+                    reason="Terminal is disabled at the 'standard' permission level.",
+                ),
+            ]
+            return denied + [
+                policy.allow(tool, name="standard") for tool in file_tools + write_tools
+            ] + [policy.allow(types.BuiltinTools.ASK_QUESTION.value, name="standard"),
+                 policy.allow(types.BuiltinTools.FINISH.value, name="standard")]
+
+        # TRUSTED: file tools plus terminal behind classification + approval.
+        async def approve_command(tool_call, reason: str = "") -> bool:
+            detail = self._describe_tool_call(tool_call)
+            command = self._command_from(tool_call)
+            verdict = safety.classify_command(
+                command, allow_install=self.settings.allow_network_install
+            )
+
+            if verdict.risk is safety.CommandRisk.BLOCKED:
+                self.log("error", "command_blocked", f"{command}\n({verdict.reason})")
+                return False
+
+            if verdict.risk is safety.CommandRisk.SAFE:
+                self.log("info", "command_auto_approved", command)
+                return True
+
+            self.log("info", "approval_requested", f"{command}\n({verdict.reason})")
+            approved = await asyncio.to_thread(
+                self.approvals.request, "run_command", f"{command}\n({verdict.reason})", 300.0
+            )
+            self.log("info", "approval_" + ("granted" if approved else "denied"), command)
+            return approved
+
+        return [
+            policy.ask_user(
+                types.BuiltinTools.RUN_COMMAND.value,
+                handler=approve_command,
+                name="confirm_commands",
+                reason="Terminal commands require approval.",
+            ),
+            policy.allow("*", name="trusted"),
+        ]
+
+    @staticmethod
+    def _command_from(tool_call: Any) -> str:
+        args = getattr(tool_call, "args", None) or {}
+        if isinstance(args, dict):
+            for key in ("command", "cmd", "CommandLine", "command_line"):
+                if key in args and isinstance(args[key], str):
+                    return args[key]
+        return str(args)[:500]
+
+    def _describe_tool_call(self, tool_call: Any) -> str:
+        try:
+            args = getattr(tool_call, "arguments", None) or getattr(tool_call, "args", None)
+            if args is None and hasattr(tool_call, "as_dict"):
+                args = tool_call.as_dict()
+            name = getattr(tool_call, "name", "tool")
+            return f"{name} {json.dumps(args, default=str) if isinstance(args, dict) else args}"
+        except Exception:  # noqa: BLE001 - display only
+            return str(tool_call)[:800]
+
+    @staticmethod
+    def _system_prompt(workspace: Path) -> str:
+        """Base prompt plus the workspace map the small model needs."""
+        try:
+            files = sorted(
+                p.relative_to(workspace).as_posix()
+                for p in workspace.rglob("*")
+                if p.is_file()
+                and not any(
+                    part in {'.git', 'node_modules', '__pycache__', '.venv', 'dist', 'build'}
+                    for part in p.relative_to(workspace).parts
+                )
+            )[:60]
+        except OSError:
+            files = []
+        listing = "\n".join(f"  - {name}" for name in files) or "  (empty workspace)"
+        return (
+            f"{SYSTEM_PROMPT}\n"
+            f"WORKSPACE ROOT: {workspace}\n"
+            "Always pass RELATIVE paths (for example 'app.py' or 'src/app.py'). "
+            "Never invent a path and never use paths outside the workspace.\n"
+            "Files that exist right now:\n"
+            f"{listing}\n"
+        )
+
+    # -- agent lifecycle -----------------------------------------------------
+    async def _start_agent(self, agent_settings: AgentSettings):
+        from google.antigravity import Agent, LocalOpenAIAgentConfig
+
+        signature = (
+            agent_settings.model,
+            str(agent_settings.workspace),
+            agent_settings.permission.value,
+        )
+        if self._agent is not None and self._signature == signature:
+            return self._agent
+
+        await self._stop_agent()
+
+        from ollama_bridge import ensure_bridge
+
+        bridge = ensure_bridge(
+            self.settings.ollama_host,
+            self.settings.bridge_port,
+            self.settings.num_thread,
+            self.settings.num_ctx,
+        )
+
+        config = LocalOpenAIAgentConfig(
+            model=agent_settings.model,
+            base_url=bridge.base_url,
+            workspaces=[str(agent_settings.workspace)],
+            policies=self.build_policies(agent_settings),
+            system_instructions=self._system_prompt(agent_settings.workspace),
+            hooks=self._make_hooks(),
+        ).lightweight()
+
+        self._agent = Agent(config)
+        await self._agent.__aenter__()
+        self._signature = signature
+        self.log("info", "agent_started", f"{agent_settings.model} @ {agent_settings.workspace}")
+        return self._agent
+
+    def _make_hooks(self) -> list:
+        from google.antigravity.hooks import hooks as hooks_mod
+        from google.antigravity import types
+
+        worker = self
+
+        class ActivityHook(hooks_mod.PreToolCallDecideHook):
+            """Logs every tool call and enforces the workspace path guard."""
+
+            async def run(self, context, data):
+                name = getattr(data, "name", "tool")
+                detail = worker._describe_tool_call(data)
+                worker.log("tool", name, detail)
+
+                workspace = worker.current_workspace
+                if workspace:
+                    for value in (getattr(data, "args", None) or {}).values():
+                        if not isinstance(value, str) or not value.strip():
+                            continue
+                        if len(value) > 260 or "\n" in value:
+                            continue
+                        looks_like_path = (
+                            (":\\" in value or value.startswith(("/", ".\\", "./")))
+                            and any(sep in value for sep in ("\\", "/"))
+                        )
+                        if not looks_like_path:
+                            continue
+                        reason = safety.protected_reason(value)
+                        if reason:
+                            worker.log("error", "path_blocked", f"{value} ({reason})")
+                            return types.HookResult(
+                                allow=False,
+                                message=f"Access denied: {reason}.",
+                            )
+                return types.HookResult(allow=True)
+
+        class ResultHook(hooks_mod.PostToolCallHook):
+            async def run(self, context, data):
+                name = getattr(data, "name", "tool")
+                error = getattr(data, "error", None)
+                result = getattr(data, "result", "") or ""
+                worker.log(
+                    "error" if error else "result",
+                    name,
+                    str(error or result)[:1500],
+                )
+
+        return [ActivityHook(), ResultHook()]
+
+    async def _stop_agent(self) -> None:
+        if self._agent is not None:
+            try:
+                await self._agent.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+            self._agent = None
+            self._signature = None
+
+    # -- chat ----------------------------------------------------------------
+    def new_conversation(self, model: str = "") -> Conversation:
+        self.current = Conversation(model=model or self.settings.active_model())
+        self.conversations.save(self.current)
+        return self.current
+
+    def load_conversation(self, conversation_id: str) -> Conversation | None:
+        convo = self.conversations.load(conversation_id)
+        if convo:
+            self.current = convo
+        return convo
+
+    def chat_stream(self, message: str, agent_settings: AgentSettings):
+        """Start a turn and return a thread-safe queue of token/done/error events."""
+        import queue as thread_queue
+
+        events: thread_queue.Queue = thread_queue.Queue()
+        self.current_workspace = str(agent_settings.workspace)
+
+        async def runner():
+            try:
+                agent = await self._start_agent(agent_settings)
+                response = await agent.chat(message)
+                collected = []
+                async for token in response:
+                    text = token if isinstance(token, str) else str(token)
+                    collected.append(text)
+                    events.put({"type": "token", "text": text})
+                full = "".join(collected).strip()
+                if not full:
+                    try:
+                        full = (await response.text()).strip()
+                    except Exception:  # noqa: BLE001
+                        full = ""
+                events.put({"type": "done", "text": full})
+            except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.log("error", "chat", self.last_error)
+                events.put({"type": "error", "error": self.last_error})
+
+        class _Done:
+            pass
+
+        def _drain():
+            asyncio.run_coroutine_threadsafe(runner(), self._ensure_loop())
+
+        threading.Thread(target=_drain, name="agent-submit", daemon=True).start()
+        return events
+
+    def shutdown(self) -> None:
+        self.approvals.decline_all()
+        try:
+            self._submit(self._stop_agent()).result(timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._loop.stop)

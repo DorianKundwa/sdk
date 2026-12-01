@@ -1,0 +1,258 @@
+# Local Antigravity
+
+A fully local AI coding environment for Windows: the official **Google Antigravity SDK**
+driving a **local Ollama model** on a CPU-only laptop, with a permission system, a
+lightweight web UI, model management and tests.
+
+No cloud API key. No NVIDIA GPU. No subscription. Internet is only needed for the initial
+downloads.
+
+---
+
+## Status — what is actually verified
+
+Measured on the target machine (HP ProBook x360 435 G7, Ryzen 7 PRO 4750U, 16 GB, Windows 11),
+2026-12-01.
+
+| Capability | Status | Evidence |
+|---|---|---|
+| Ollama + local model serving | **Working** | Ollama 0.40.19, `qwen2.5-coder:3b` / `7b` installed |
+| Antigravity SDK imports and runs locally | **Working** | `google-antigravity` 0.1.24, Python 3.12 |
+| Agent reads a project, fixes a real bug, runs the tests | **Working** | 3/3 real runs; `1 passed` from pytest inside the agent loop |
+| File create / edit with backup | **Working** | 53 automated tests + live agent runs |
+| Terminal with policy + approval | **Working** | safe commands auto-approved, risky ones blocked/asked |
+| Web UI (chat, models, project, activity, approvals) | **Working** | live chat turn answered through `/api/chat` |
+| Offline operation | **Working** | full fix+test cycle with all outbound HTTP routed to a dead proxy |
+| Antigravity **IDE** using a local model | **Not supported** | see [docs/ANTIGRAVITY_IDE.md](docs/ANTIGRAVITY_IDE.md) |
+| Model speeds | **Measured** | 8.35 tok/s (3B), 3.77 tok/s (7B) — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+
+Not tested: sustained multi-minute generation under thermal load, and the IDE extension
+option described in the IDE report (not installed, needs your approval).
+
+## Architecture
+
+```
+ your project folder  ──►  Antigravity SDK agent loop  ──►  Ollama (127.0.0.1:11434)
+        ▲                        │                                  ▲
+        │                        │ tools: view/create/edit_file,     │
+        │                        │        run_command, list_directory│
+        │                        ▼                                  │
+        │              ollama_bridge.py (127.0.0.1:11435/v1) ───────┘
+        │              OpenAI-compatible adapter that turns
+        │              the model's text tool calls into real
+        │              OpenAI tool_calls
+        │
+   web UI (Flask, 127.0.0.1:8765)  ── chat, model switching, approvals, activity
+```
+
+### Why the bridge exists
+
+Ollama's `/v1` endpoint (and its native `/api/chat`) returns tool calls from these quantised
+Qwen2.5-Coder builds as **text**, not as `tool_calls`. The SDK therefore never saw a tool
+call and the agent silently did nothing. `ollama_bridge.py` serves an OpenAI-compatible
+endpoint that parses those text tool calls into real `tool_calls`. It is standard library
+only, binds to loopback, and is the piece that makes local agents actually work.
+
+## Requirements
+
+* Windows 10/11 x64
+* Python **3.10+** (3.12 used here; the SDK requires ≥3.10 — the system default 3.9 is not enough)
+* [Ollama for Windows](https://ollama.com/download/windows)
+* ~6 GB free disk for the 3B + 7B models
+
+## Install
+
+```powershell
+cd LocalAntigravity
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+```
+
+The script finds a suitable Python, creates `.venv`, installs `requirements.txt`, verifies
+Ollama, pulls `qwen2.5-coder:3b` if missing, creates `.env` and runs diagnostics.
+It never installs system software — if Ollama or Python is missing it tells you what to do.
+
+## Run
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\launch.ps1
+```
+
+Opens <http://127.0.0.1:8765>. Options: `-Workspace C:\code\myapp`, `-Port 8800`,
+`-StartOllama`, `-NoBrowser`.
+
+Stop:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\shutdown.ps1
+```
+
+Stops the recorded server process (and its children) and unloads models from RAM.
+
+### Terminal-only use
+
+```powershell
+.venv\Scripts\python.exe main.py chat          # interactive session
+.venv\Scripts\python.exe main.py ask "explain app.py"
+.venv\Scripts\python.exe main.py --workspace C:\code\myapp chat
+```
+
+## Using the agent
+
+1. **Point it at a project** — web UI *Project* box, or `-Workspace`, or
+   `ANTIGRAVITY_WORKSPACE` in `.env`.
+2. **Pick a permission level** (web UI *Permission*):
+
+| Level | Can do |
+|---|---|
+| `read_only` | list, search, read files |
+| `standard` | + create and edit files (default) |
+| `trusted` | + run terminal commands |
+
+3. **Ask for work.** Good prompts are concrete:
+   * "Read app.py and test_app.py, then add a `due_date` field to the task model and update the tests."
+   * "The test in test_app.py fails; find the cause, fix it and run pytest."
+   * "Refactor `count_done` into a reusable helper and explain the change."
+
+The agent inspects first, plans, edits, runs tests, and reports what it changed. Every
+overwrite is backed up to `logs/backups/<timestamp>/`.
+
+**Expect ~8 tokens/second.** A small fix takes 1–3 minutes. Give it a focused task rather
+than a vague one; the 3B model is a good pair programmer, not an architect.
+
+### Approvals
+
+At `trusted` level every terminal command is classified first:
+
+* **safe** (`pytest`, `git status`, `python x.py`, …) → runs automatically,
+* **needs approval** (installs, deletes, unknown binaries) → the UI shows an *Allow / Deny*
+  panel; the console `chat` mode asks `[y/N]`,
+* **blocked** (format, registry, diskpart, privilege elevation, piping downloads into a shell) → always refused.
+
+File tools are additionally restricted to the workspace, and credential/IDE/system paths
+(`C:\Windows`, `C:\Program Files`, `.ssh`, `.aws`, browser profiles, `AppData\…\Antigravity`,
+`.env`) are refused even inside it.
+
+## Models
+
+```powershell
+scripts\models.ps1                              # list, with the active model marked *
+scripts\models.ps1 -Pull qwen2.5-coder:7b       # download
+scripts\models.ps1 -Use qwen2.5-coder:7b        # switch (also in the web UI)
+scripts\models.ps1 -Info qwen2.5-coder:3b
+scripts\models.ps1 -Remove <name>               # asks first
+scripts\models.ps1 -Benchmark                   # measures tok/s, load, TTFT
+```
+
+Measured on this laptop:
+
+| Model | Disk | tok/s | Verdict |
+|---|---|---|---|
+| `qwen2.5-coder:3b` | 1.9 GB | **8.35** | default — fast, solved the test task every run |
+| `qwen2.5-coder:7b` | 4.7 GB | 3.77 | better diffs, ~2× slower |
+| `qwen3:4b` | 2.5 GB | 5.82 | chatty, worse at tool use here |
+| `qwen3.5:9b` | 6.6 GB | 3.00 | too slow for an agent loop on this CPU |
+
+Only one model is loaded at a time; `keep_alive=10m` releases it when idle.
+
+## Configuration (`.env`)
+
+Copy `.env.example` → `.env` (setup does it). Key entries:
+
+```ini
+ANTIGRAVITY_MODEL=qwen2.5-coder:3b
+ANTIGRAVITY_NUM_THREAD=16        # measured best on this CPU
+ANTIGRAVITY_NUM_CTX=16384
+ANTIGRAVITY_MAX_TOKENS=2048
+ANTIGRAVITY_PERMISSION=standard  # read_only | standard | trusted
+ANTIGRAVITY_APPROVE_COMMANDS=true
+ANTIGRAVITY_WEB_PORT=8765
+# ANTIGRAVITY_WORKSPACE=C:/code/my-project
+```
+
+## Tests
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests -q            # 53 passed, 1 skipped
+```
+
+The slow real-model test is opt-in:
+
+```powershell
+$env:ANTIGRAVITY_E2E=1
+.venv\Scripts\python.exe -m pytest tests/test_agent_e2e.py -v -s
+```
+
+It starts a real agent against Ollama, has it fix a failing test in a temp project, and
+asserts the file changed. Takes ~2.5 minutes with the 3B.
+
+## Diagnostics
+
+```powershell
+scripts\diagnostics.ps1        # hardware, Python, Ollama, models, UI, IDE version
+.venv\Scripts\python.exe main.py doctor
+```
+
+If Ollama is down the scripts say so explicitly rather than failing quietly:
+
+```
+[!] Ollama is not responding at http://127.0.0.1:11434
+    Start it with:  ollama serve
+```
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `No module named google.antigravity` | Wrong Python. Use `.venv\Scripts\python.exe` (3.12); the SDK needs ≥3.10 |
+| `Cannot reach Ollama` | Start Ollama (`ollama serve` or the Start-menu app), then re-run |
+| Agent answers without reading your files | Vague prompt at 3B. Say "read `app.py` first and quote the function" |
+| Agent invents a path / loops on `view_file` | Model lost track of the root. Restart the conversation; keep the project small |
+| `google-antigravity` install fails | Python < 3.10. `py -3.12` must exist; create the venv with it |
+| Web UI port busy | `-Port 8800`, or run `scripts\shutdown.ps1` |
+| Agent tool calls do nothing | The bridge is not running — it is started automatically; check the console for `Cannot reach Ollama` |
+| Very slow (>5 min for a small fix) | 7B or 9B active, or another model is still in RAM: `scripts\shutdown.ps1`, then switch to 3B |
+
+## Offline operation
+
+After setup, everything runs without internet. Verified by running a complete agent cycle
+(fix a bug → run pytest → pass) with `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` pointed at a
+dead port and only `127.0.0.1` exempt. The SDK uses no API key; all endpoints are loopback
+(`11434` Ollama, `11435` bridge, `8765` UI). A true airgap test (disabling the network
+adapter) needs your approval and was not performed.
+
+## Updating
+
+```powershell
+.venv\Scripts\python.exe -m pip install -U -r requirements.txt   # Python deps
+ollama pull qwen2.5-coder:3b                                     # model refresh
+```
+
+Antigravity IDE updates itself; re-check [docs/ANTIGRAVITY_IDE.md](docs/ANTIGRAVITY_IDE.md)
+after a major version bump.
+
+## Project layout
+
+```
+LocalAntigravity/
+  main.py              CLI: chat, ask, serve, models, bench, doctor
+  config.py            settings from .env, tuned defaults
+  agent.py             SDK agent, policies, approvals, activity log
+  ollama_bridge.py     OpenAI-compatible adapter (text tool calls -> tool_calls)
+  safety.py            permission levels, path guards, command classification
+  workspace_manager.py project scan, file ops, backups, diffs
+  terminal_manager.py  controlled subprocess execution
+  model_manager.py     list/pull/use/remove/info/benchmark
+  conversation.py      JSON conversation history
+  web/                 Flask app, template, static assets
+  scripts/             setup / launch / shutdown / diagnostics / models
+  tests/               53 unit tests + opt-in real-model test
+  docs/                IDE compatibility report, benchmark report
+  workspace/demo_project/  small Flask project to try the agent on
+```
+
+## Hardware limits to keep in mind
+
+16 GB of RAM shared with Windows and the IDE is the real constraint, not the CPU. The 3B
+model leaves ~5–8 GB free; the 7B roughly halves that. Nothing here will make a 7B model
+feel fast on this laptop — it is honest local inference, not a cloud substitute. It is
+genuinely useful for scoped work: read this file, fix this function, run these tests.

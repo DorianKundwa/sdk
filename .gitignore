@@ -1,0 +1,27 @@
+# Python virtual environments (recreated by scripts/setup.ps1)
+.venv/
+LocalAntigravity/.venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets and runtime data
+.env
+LocalAntigravity/.env
+LocalAntigravity/logs/
+logs/
+
+# Scratch files used while building/verifying the project
+.probe/
+LocalAntigravity/.probe_turn.py
+LocalAntigravity/logs/launch-test.log
+
+# Editor / OS noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

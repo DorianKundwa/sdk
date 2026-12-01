@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Local Antigravity</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Local <span>Antigravity</span></div>
+  <div class="status">
+    <span id="ollama-badge" class="badge">checking…</span>
+    <span class="badge" id="model-badge">model</span>
+    <span class="badge" id="perm-badge">standard</span>
+  </div>
+  <button id="settings-btn" class="ghost">Settings</button>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <section>
+      <h2>Model</h2>
+      <select id="model-select"></select>
+      <div class="row">
+        <button id="bench-btn" class="ghost small">Benchmark</button>
+        <button id="new-conv-btn" class="ghost small">New chat</button>
+      </div>
+      <div id="bench-result" class="hint"></div>
+    </section>
+
+    <section>
+      <h2>Project</h2>
+      <div id="workspace-path" class="path">…</div>
+      <input id="project-input" placeholder="C:\path\to\project" />
+      <button id="project-btn" class="ghost small">Open project</button>
+      <div id="project-summary" class="hint"></div>
+    </section>
+
+    <section>
+      <h2>Permission</h2>
+      <select id="perm-select">
+        <option value="read_only">read only — inspect files</option>
+        <option value="standard">standard — edit files</option>
+        <option value="trusted">trusted — edit files + terminal</option>
+      </select>
+      <p class="hint">Terminal commands always require approval, and dangerous commands are refused.</p>
+    </section>
+
+    <section>
+      <h2>Files</h2>
+      <div id="file-list" class="filelist"></div>
+    </section>
+  </aside>
+
+  <section class="chat">
+    <div id="messages" class="messages"></div>
+    <div id="approvals" class="approvals hidden"></div>
+    <form id="chat-form" class="composer">
+      <textarea id="chat-input" rows="2" placeholder="Ask the agent to inspect, build, fix or test your project…"></textarea>
+      <button id="send-btn" type="submit">Send</button>
+    </form>
+    <div id="typing" class="hint"></div>
+  </section>
+
+  <aside class="activity">
+    <div class="tabs">
+      <button class="tab active" data-tab="activity">Agent activity</button>
+      <button class="tab" data-tab="terminal">Terminal</button>
+    </div>
+    <div id="pane-activity" class="pane"></div>
+    <div id="pane-terminal" class="pane hidden"></div>
+  </aside>
+</main>
+
+<div id="settings-modal" class="modal hidden">
+  <div class="modal-box">
+    <h2>How this works</h2>
+    <ul>
+      <li>Everything runs on this laptop through Ollama at <code id="s-host"></code>.</li>
+      <li>No cloud API key is used anywhere — the Antigravity SDK talks to the local server.</li>
+      <li>File writes create a backup under <code>LocalAntigravity/logs/backups</code>.</li>
+      <li>The agent is confined to the selected project folder.</li>
+      <li>Dangerous commands (disk format, registry, privilege elevation) are always refused.</li>
+    </ul>
+    <h3>Useful commands</h3>
+    <pre>python main.py doctor
+python main.py models
+python main.py bench
+scripts\launch.ps1</pre>
+    <button id="settings-close" class="ghost">Close</button>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
