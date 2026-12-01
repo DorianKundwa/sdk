@@ -19,12 +19,15 @@ Measured on the target machine (HP ProBook x360 435 G7, Ryzen 7 PRO 4750U, 16 GB
 | Ollama + local model serving | **Working** | Ollama 0.40.19, `qwen2.5-coder:3b` / `7b` installed |
 | Antigravity SDK imports and runs locally | **Working** | `google-antigravity` 0.1.24, Python 3.12 |
 | Agent reads a project, fixes a real bug, runs the tests | **Working** | 3/3 real runs; `1 passed` from pytest inside the agent loop |
-| File create / edit with backup | **Working** | 53 automated tests + live agent runs |
+| File create / edit / folder create with backup | **Working** | live run created `hello.py`; 63 automated tests |
+| Agent-driven file **deletion**, always confirmed | **Working** | live run deleted `scratch.txt` via the custom tool; backup kept |
+| Conversation history in the UI | **Working** | `logs/conversations/*.json`, sidebar list, click to reload |
 | Terminal with policy + approval | **Working** | safe commands auto-approved, risky ones blocked/asked |
 | Web UI (chat, models, project, activity, approvals) | **Working** | live chat turn answered through `/api/chat` |
 | Offline operation | **Working** | full fix+test cycle with all outbound HTTP routed to a dead proxy |
 | Antigravity **IDE** using a local model | **Not supported** | see [docs/ANTIGRAVITY_IDE.md](docs/ANTIGRAVITY_IDE.md) |
-| Model speeds | **Measured** | 8.35 tok/s (3B), 3.77 tok/s (7B) — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+| Model speeds | **Measured** | 5–8.4 tok/s (3B), 2–3.8 tok/s (7B) depending on system load |
+| CPU utilisation / RAM during inference | **Measured** | 42 % of 16 threads, 2.5 GB RAM (3B) — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 
 Not tested: sustained multi-minute generation under thermal load, and the IDE extension
 option described in the IDE report (not installed, needs your approval).
@@ -114,7 +117,19 @@ Stops the recorded server process (and its children) and unloads models from RAM
    * "Refactor `count_done` into a reusable helper and explain the change."
 
 The agent inspects first, plans, edits, runs tests, and reports what it changed. Every
-overwrite is backed up to `logs/backups/<timestamp>/`.
+overwrite **and every deletion** is backed up to `logs/backups/<timestamp>/`.
+
+Deletion is a custom tool (the SDK has none): the agent can only remove a file inside the
+workspace, and it must ask you first — in the UI an *Allow / Deny* panel appears, in the
+console it prompts `[y/N]`.
+
+### Extra tools the agent has
+
+Beyond the SDK's `view_file`, `create_file`, `edit_file`, `list_directory` and `run_command`,
+this project registers two more (`agent.py` → `build_file_tools`):
+
+* `delete_file(path)` — confirmation required, backup kept,
+* `create_folder(path)` — creates nested folders inside the project.
 
 **Expect ~8 tokens/second.** A small fix takes 1–3 minutes. Give it a focused task rather
 than a vague one; the 3B model is a good pair programmer, not an architect.
@@ -172,7 +187,7 @@ ANTIGRAVITY_WEB_PORT=8765
 ## Tests
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests -q            # 53 passed, 1 skipped
+.venv\Scripts\python.exe -m pytest tests -q            # 63 passed, 1 skipped
 ```
 
 The slow real-model test is opt-in:
@@ -245,7 +260,7 @@ LocalAntigravity/
   conversation.py      JSON conversation history
   web/                 Flask app, template, static assets
   scripts/             setup / launch / shutdown / diagnostics / models
-  tests/               53 unit tests + opt-in real-model test
+  tests/               63 unit tests + opt-in real-model test
   docs/                IDE compatibility report, benchmark report
   workspace/demo_project/  small Flask project to try the agent on
 ```

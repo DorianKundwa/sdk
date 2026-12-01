@@ -76,6 +76,14 @@ button.primary { background: var(--accent-dim); border-color: var(--accent-dim);
   font-size: 11px; color: var(--muted); word-break: break-all; margin-bottom: 8px;
 }
 
+.convlist { font-size: 12px; }
+.conv {
+  padding: 5px 8px; margin-bottom: 3px; border-radius: 6px; cursor: pointer;
+  color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px solid transparent;
+}
+.conv:hover { background: var(--panel-2); color: var(--text); border-color: var(--line); }
+
 .filelist { font-size: 12px; font-family: "Cascadia Mono", Consolas, monospace; }
 .filelist div { padding: 2px 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

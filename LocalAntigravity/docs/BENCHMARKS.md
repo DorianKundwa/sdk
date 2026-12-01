@@ -20,6 +20,7 @@ Ollama's own counters were used rather than wall-clock guesswork: each `/api/cha
 reports `load_duration`, `prompt_eval_duration`, `eval_count` and `eval_duration`.
 
 * `tok/s` = `eval_count / eval_duration` (pure generation speed, load excluded)
+* CPU/RAM sampled from `llama-server.exe` + `ollama.exe` (the former does the inference)
 * `ttft` = `load_duration + prompt_eval_duration` (time to first token after a cold start)
 * Each model was explicitly unloaded (`keep_alive: 0`) before its run, so load time is
   genuinely cold.
@@ -55,12 +56,37 @@ run the test suite*. Fixture project with a deliberately failing test.
 
 Both models solved the task. The 7B was ~2× slower for a marginally nicer diff.
 
+### CPU and memory during inference (3B, 16 threads)
+
+Measured over one 38.1 s generation (133 tokens) by sampling process CPU time and
+working set before and after. Note that inference runs in Ollama's child process
+`llama-server.exe`, not in `ollama.exe` — measuring the wrong process reports ~0 %.
+
+| Metric | Value |
+|---|---|
+| Wall time for the request | 38.1 s |
+| CPU time consumed | 255.1 s |
+| Effective parallelism | ~6.7 cores of 16 threads |
+| Average CPU utilisation | **42 %** of all 16 logical CPUs |
+| llama-server RAM while loaded | **2 516 MB** |
+
+So the CPU is *not* the limiter at 16 threads — memory bandwidth is. Raising threads
+from 8 to 16 gave only 7.94 → 8.35 tok/s, which is why the recommended default is 16 but
+why you should not expect linear scaling.
+
+### Throughput variance (important)
+
+The same 3B model measured **8.35 tok/s** on an idle machine and **4.75–5.36 tok/s** while
+Freebuff, Chrome and the IDE were open and busy. Treat tok/s as a range of roughly **5–8**
+for the 3B and **2–3.8** for the 7B on this laptop. Close heavy applications for the best
+agent latency.
+
 ### RAM
 
 | State | Working set |
 |---|---|
-| Ollama idle (no model) | ~35 MB (service) |
-| 3B loaded | ~2.5–3 GB |
+| Ollama service idle (model unloaded) | ~27–35 MB |
+| 3B loaded (`llama-server.exe`) | ~2.5 GB |
 | 7B loaded | ~5.5 GB |
 
 With Windows + the Antigravity IDE open there was 5.8–8.1 GB free during this session.
@@ -86,8 +112,20 @@ takes 100 s of pure generation, and a multi-step agent loop becomes minutes of w
 * Model unloading: `keep_alive=10m` in use, and `scripts\shutdown.ps1` unloads immediately.
   This keeps RAM free for the IDE when you are not using the agent.
 
+## Runtime detail worth knowing
+
+Ollama launches `llama-server.exe` with `--no-jinja --chat-template chatml`. With ChatML and
+no Jinja templates, these Qwen2.5-Coder builds do not produce native tool calls — the model
+writes a JSON tool call as text. That is the reason `ollama_bridge.py` exists, and it is
+visible in the process command line:
+
+```
+llama-server.exe --model ... --chat-template chatml --no-jinja -t 16 -c 4096
+```
+
 ## What was not measured
 
-* Sustained generation beyond ~250 tokens (thermals may reduce throughput on a long run).
+* Sustained generation beyond ~500 tokens under thermal load.
 * The 7B under a full IDE workload.
 * Prompt-processing throughput for very large contexts (e.g. a 40k-token file tree).
+* GPU/VRAM behaviour (the integrated Radeon is not used by Ollama here; CPU inference only).

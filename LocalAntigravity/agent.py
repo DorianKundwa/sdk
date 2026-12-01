@@ -79,6 +79,57 @@ class AgentSettings:
         )
 
 
+def build_file_tools(worker: "AgentWorker", workspace: Path) -> list:
+    """Extra file tools the SDK does not ship: delete (confirmed) and mkdir.
+
+    Defined at module level so they can be tested without a running model.
+    """
+    from workspace_manager import WorkspaceManager
+
+    manager = WorkspaceManager(workspace, worker.settings.backups_dir)
+
+    async def delete_file(path: str) -> str:
+        """Delete a file inside the project. The user must confirm first.
+
+        Args:
+          path: Path relative to the project root, e.g. 'old_module.py'.
+        """
+        try:
+            target = manager.resolve(path, must_exist=True)
+        except (safety.PathAccessError, FileNotFoundError) as exc:
+            return f"Refused: {exc}"
+        if target.is_dir():
+            return "Refused: that is a directory. Delete files individually."
+        relative = manager.relative(target)
+        approved = await asyncio.to_thread(
+            worker.approvals.request,
+            "delete_file",
+            f"Delete {relative}\n(a backup is kept in logs/backups)",
+            300.0,
+        )
+        if not approved:
+            worker.log("info", "delete_denied", relative)
+            return "The user declined this deletion. Do not retry it."
+        result = manager.delete_file(relative)
+        worker.log("info", "deleted", f"{relative} (backup: {result['backup']})")
+        return f"Deleted {relative}. A backup was kept at {result['backup']}."
+
+    async def create_folder(path: str) -> str:
+        """Create a folder inside the project.
+
+        Args:
+          path: Folder path relative to the project root, e.g. 'src/utils'.
+        """
+        try:
+            result = manager.make_dir(path)
+        except (safety.PathAccessError, OSError) as exc:
+            return f"Refused: {exc}"
+        worker.log("info", "folder_created", result["path"])
+        return f"Folder ready: {result['path']}"
+
+    return [delete_file, create_folder]
+
+
 class ApprovalBroker:
     """Thread-safe queue of pending approvals for terminal commands."""
 
@@ -214,7 +265,8 @@ class AgentWorker:
                 ),
             ]
             return denied + [
-                policy.allow(tool, name="standard") for tool in file_tools + write_tools
+                policy.allow(tool, name="standard")
+                for tool in file_tools + write_tools + ["delete_file", "create_folder"]
             ] + [policy.allow(types.BuiltinTools.ASK_QUESTION.value, name="standard"),
                  policy.allow(types.BuiltinTools.FINISH.value, name="standard")]
 
@@ -249,6 +301,7 @@ class AgentWorker:
                 reason="Terminal commands require approval.",
             ),
             policy.allow("*", name="trusted"),
+            policy.allow("delete_file", name="delete_needs_confirmation"),
         ]
 
     @staticmethod
@@ -325,6 +378,9 @@ class AgentWorker:
             policies=self.build_policies(agent_settings),
             system_instructions=self._system_prompt(agent_settings.workspace),
             hooks=self._make_hooks(),
+            tools=build_file_tools(self, agent_settings.workspace)
+            if agent_settings.permission.allows_writes
+            else None,
         ).lightweight()
 
         self._agent = Agent(config)

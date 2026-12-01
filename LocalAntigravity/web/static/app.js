@@ -116,6 +116,7 @@ async function poll() {
       }
       streamingEl = null;
       streamingText = "";
+      refreshConversations();
     } else if (event.type === "error") {
       if (streamingEl) {
         streamingEl.className = "msg error";
@@ -149,6 +150,38 @@ async function refreshActivity() {
       const clone = el.cloneNode(true);
       terminal.appendChild(clone);
     }
+  }
+}
+
+async function refreshConversations() {
+  const res = await api.get("/api/conversations");
+  const box = $("conversation-list");
+  box.innerHTML = "";
+  const items = (res.conversations || []).slice(0, 12);
+  if (!items.length) {
+    box.textContent = "no saved conversations yet";
+    box.className = "convlist hint";
+    return;
+  }
+  box.className = "convlist";
+  for (const convo of items) {
+    const row = document.createElement("div");
+    row.className = "conv";
+    row.textContent = convo.title || convo.id;
+    row.title = `${convo.message_count} messages · ${convo.model || "unknown model"}`;
+    row.addEventListener("click", () => loadConversation(convo.id));
+    box.appendChild(row);
+  }
+}
+
+async function loadConversation(id) {
+  const res = await api.get(`/api/conversation/${id}`);
+  if (!res.ok) return;
+  $("messages").innerHTML = "";
+  streamingEl = null;
+  streamingText = "";
+  for (const message of res.conversation.messages) {
+    addMessage(message.role === "user" ? "user" : "assistant", message.content);
   }
 }
 
@@ -236,6 +269,7 @@ async function init() {
     await api.post("/api/conversation/new", {});
     $("messages").innerHTML = "";
     addMessage("assistant", "New conversation. What should we work on?");
+    refreshConversations();
   });
 
   document.querySelectorAll(".tab").forEach((tab) =>
@@ -251,6 +285,7 @@ async function init() {
   $("settings-close").addEventListener("click", () => $("settings-modal").classList.add("hidden"));
 
   await refreshTree();
+  await refreshConversations();
   poll();
   setInterval(poll, 900);
 }
